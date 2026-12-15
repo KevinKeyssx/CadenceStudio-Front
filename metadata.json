@@ -1,0 +1,6 @@
+{
+  "name": "Cadencia",
+  "description": "Estudio creativo en Svelte 5 para animar diapositivas de imágenes con transiciones configurables, música de fondo con recorte de precisión y exportación a Video o GIF.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
