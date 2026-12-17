@@ -261,6 +261,16 @@ input[type="range"].studio-slider::-moz-range-thumb {
 .anim-preview-blur-dissolve { animation: preview-blur 2.2s ease-in-out infinite; }
 .anim-preview-split-blinds { animation: preview-blinds 2.2s ease-in-out infinite; }
 
+@keyframes aurora-eq-bar {
+  0%, 100% { transform: scaleY(0.28); opacity: 0.65; }
+  50% { transform: scaleY(1); opacity: 1; }
+}
+
+.aurora-eq-bar {
+  transform-origin: bottom;
+  animation: aurora-eq-bar 0.95s ease-in-out infinite;
+}
+
 .anim-thumb-idle {
   animation-play-state: paused;
 }

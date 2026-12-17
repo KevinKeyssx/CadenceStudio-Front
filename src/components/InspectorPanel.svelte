@@ -9,6 +9,8 @@
     getDimensions,
     type AnimationId,
     type AspectRatioId,
+    type AudioPlaylistConfig,
+    type AudioSourceMode,
     type AudioTrackState,
     type ExportFormat,
     type ExportResolution,
@@ -26,8 +28,12 @@
     config,
     slideCount,
     totalDuration,
+    audioMode,
     audioTrack,
+    audioPlaylist,
+    playlistDuration,
     isLoadingAudio,
+    onChangeAudioMode,
     exportFormat,
     exportResolution,
     exportFps,
@@ -57,8 +63,12 @@
     config: RenderConfig;
     slideCount: number;
     totalDuration: number;
+    audioMode: AudioSourceMode;
     audioTrack: AudioTrackState | null;
+    audioPlaylist: AudioPlaylistConfig;
+    playlistDuration: number;
     isLoadingAudio: boolean;
+    onChangeAudioMode: ( mode: AudioSourceMode ) => void;
     exportFormat: ExportFormat;
     exportResolution: ExportResolution;
     exportFps: number;
@@ -365,7 +375,46 @@
           onchange={handleInspectorAudioChange}
         />
 
-        {#if !audioTrack}
+        <!-- Mode Indicator / Quick Switch -->
+        <div
+          class="grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-200/60 dark:bg-slate-950/60 border border-indigo-500/10 dark:border-white/6"
+        >
+          <button
+            type="button"
+            onclick={() => onChangeAudioMode( 'single' )}
+            class="py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer {audioMode === 'single'
+              ? 'bg-white/95 dark:bg-indigo-500/25 text-indigo-700 dark:text-indigo-200 shadow-xs'
+              : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'}"
+          >
+            Pista única
+          </button>
+          <button
+            type="button"
+            onclick={() => onChangeAudioMode( 'playlist' )}
+            class="py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer {audioMode === 'playlist'
+              ? 'bg-white/95 dark:bg-indigo-500/25 text-indigo-700 dark:text-indigo-200 shadow-xs'
+              : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'}"
+          >
+            Lista ({audioPlaylist.tracks.length})
+          </button>
+        </div>
+
+        {#if audioMode === 'playlist'}
+          <div class="p-3.5 rounded-xl bg-white/55 dark:bg-slate-950/45 border border-indigo-500/15 dark:border-white/8 space-y-2 text-xs">
+            <p class="font-semibold text-slate-900 dark:text-slate-100">
+              Modo Lista de canciones activo
+            </p>
+            <p class="text-slate-500 dark:text-slate-400 leading-relaxed">
+              Gestiona tus canciones, el orden (en orden o aleatorio) y las transiciones de audio desde la pestaña <strong>Lista de canciones</strong> en el editor inferior.
+            </p>
+            <div class="flex items-center justify-between pt-1 border-t border-indigo-500/10 dark:border-white/6">
+              <span class="text-slate-500 dark:text-slate-400">Canciones en lista</span>
+              <span class="font-mono tabular-nums font-semibold text-indigo-600 dark:text-cyan-300">
+                {audioPlaylist.tracks.length} · {formatTime( playlistDuration )}
+              </span>
+            </div>
+          </div>
+        {:else if !audioTrack}
           <div class="py-6 text-center space-y-4">
             <div
               class="mx-auto w-12 h-12 rounded-2xl bg-indigo-500/12 dark:bg-indigo-500/18 border border-indigo-500/20 flex items-center justify-center text-indigo-600 dark:text-indigo-300"
@@ -755,6 +804,12 @@
             <span class="text-slate-900 dark:text-slate-100">
               {#if exportFormat === 'gif'}
                 No compatible en GIF
+              {:else if audioMode === 'playlist'}
+                {#if audioPlaylist.tracks.length > 0 && !audioPlaylist.muted && audioPlaylist.volume > 0}
+                  Lista ({audioPlaylist.tracks.length} · {formatTime( playlistDuration )})
+                {:else}
+                  Sin canciones en lista
+                {/if}
               {:else if audioTrack && !audioTrack.muted && audioTrack.volume > 0}
                 Sí ({Math.round(audioTrack.volume * 100)}%{audioTrack.loop ? ', loop' : ''})
               {:else}

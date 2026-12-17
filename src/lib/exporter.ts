@@ -1,8 +1,10 @@
 import { applyPalette, GIFEncoder, quantize } from 'gifenc';
-import { scheduleExportAudio } from './audio';
+import { scheduleExportAudio, scheduleExportPlaylistAudio } from './audio';
 import { getTotalDuration, renderSlideshowFrame } from './renderer';
 import {
   getDimensions,
+  type AudioPlaylistConfig,
+  type AudioSourceMode,
   type AudioTrackState,
   type ExportResolution,
   type ExportResult,
@@ -38,13 +40,15 @@ function pickSupportedVideoMime(includeAudio: boolean): { mimeType: string; ext:
 export async function exportSlideshowVideo(options: {
   slides: SlideItem[];
   config: RenderConfig;
+  audioMode: AudioSourceMode;
   audioTrack: AudioTrackState | null;
+  audioPlaylist: AudioPlaylistConfig;
   resolution: ExportResolution;
   fps: number;
   onProgress: (pct: number, status: string) => void;
   signal: AbortSignal;
 }): Promise<ExportResult> {
-  const { slides, config, audioTrack, resolution, fps, onProgress, signal } = options;
+  const { slides, config, audioMode, audioTrack, audioPlaylist, resolution, fps, onProgress, signal } = options;
   const validSlides = slides.filter((s) => s.img && s.loaded && !s.error);
   if (validSlides.length === 0) {
     throw new Error('Sube al menos una imagen para exportar el video.');
@@ -65,13 +69,21 @@ export async function exportSlideshowVideo(options: {
   renderSlideshowFrame(ctx, width, height, validSlides, 0, config);
 
   const videoStream = canvas.captureStream(fps);
-  const includeAudio = Boolean(audioTrack && !audioTrack.muted && audioTrack.volume > 0);
+  const usePlaylist: boolean =
+    audioMode === 'playlist' &&
+    audioPlaylist.tracks.length > 0 &&
+    !audioPlaylist.muted &&
+    audioPlaylist.volume > 0;
+  const useSingle: boolean =
+    audioMode === 'single' &&
+    Boolean( audioTrack && !audioTrack.muted && audioTrack.volume > 0 );
+  const includeAudio: boolean = usePlaylist || useSingle;
   let audioCtx: AudioContext | null = null;
   let stopAudio: (() => void) | null = null;
 
   const combinedTracks: MediaStreamTrack[] = [...videoStream.getVideoTracks()];
 
-  if (includeAudio && audioTrack) {
+  if ( includeAudio ) {
     const AudioCtx =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
@@ -79,7 +91,9 @@ export async function exportSlideshowVideo(options: {
     if (audioCtx.state === 'suspended') {
       await audioCtx.resume();
     }
-    const scheduled = scheduleExportAudio(audioCtx, audioTrack, totalDuration);
+    const scheduled = usePlaylist
+      ? scheduleExportPlaylistAudio( audioCtx, audioPlaylist, totalDuration )
+      : scheduleExportAudio( audioCtx, audioTrack!, totalDuration );
     stopAudio = scheduled.stop;
     combinedTracks.push(...scheduled.stream.getAudioTracks());
   }

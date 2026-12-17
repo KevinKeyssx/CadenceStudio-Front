@@ -1,31 +1,54 @@
 <script lang="ts">
   import { onDestroy, onMount, untrack } from 'svelte';
   import { fade, scale } from 'svelte/transition';
+  import AudioLoadingOverlay, { type AudioLoadingProgress } from './components/AudioLoadingOverlay.svelte';
   import AudioTrimEditor from './components/AudioTrimEditor.svelte';
   import Footer from './components/home/Footer.svelte';
   import Header from './components/home/Header.svelte';
   import Icon from './components/Icon.svelte';
   import InspectorPanel, { type InspectorTab } from './components/InspectorPanel.svelte';
   import PreviewStage from './components/PreviewStage.svelte';
+  import ProjectsModal, { type ProjectsModalMode } from './components/ProjectsModal.svelte';
   import SlideTray from './components/SlideTray.svelte';
   import {
     AudioPreviewEngine,
+    createAudioContext,
+    decodeAudioBuffer,
     decodeAudioFile,
+    decodePlaylistAudioFile,
   } from './lib/audio';
   import { loadMusicLibraryTrack } from './musics';
   import { exportSlideshowGif, exportSlideshowVideo } from './lib/exporter';
   import { getTotalDuration } from './lib/renderer';
   import {
+    deleteProjectRecord,
+    getLocalStorageCompressedBytes,
+    getMediaBlob,
+    listSavedProjects,
+    loadProjectRecord,
+    renameProjectRecord,
+    saveMediaBlob,
+    saveProjectRecord,
+  } from './lib/storage';
+  import {
     ANIMATIONS,
     buildTransitionSequence,
     formatTime,
+    getPlaylistTimeline,
     STARTER_SLIDES_DATA,
     type AnimationId,
+    type AudioPlaylistConfig,
+    type AudioSourceMode,
     type AudioTrackState,
+    type AudioTransitionId,
     type ExportFormat,
     type ExportResolution,
     type ExportResult,
+    type PlaylistTrackItem,
     type RenderConfig,
+    type SavedProjectRecord,
+    type SavedProjectSummary,
+    type SerializedSlideItem,
     type SlideItem,
   } from './lib/types';
 
@@ -55,10 +78,34 @@
   let currentTime = $state(0);
 
   // Audio state
+  let audioMode = $state<AudioSourceMode>( 'single' );
   let audioTrack = $state<AudioTrackState | null>(null);
+  let audioPlaylist = $state<AudioPlaylistConfig>( {
+    tracks				: [],
+    orderMode			: 'ordered',
+    randomSeed			: 7319,
+    transitionMode		: 'ordered',
+    selectedTransitions	: [ 'crossfade' ],
+    transitionDuration	: 2.5,
+    playAllFull			: true,
+    volume				: 0.85,
+    muted				: false,
+    loop				: true,
+  } );
   let isLoadingAudio = $state(false);
   let audioError = $state<string | null>(null);
   let isAuditioningAudio = $state(false);
+  let audioLoadCancelled = false;
+  let audioLoadingProgress = $state<AudioLoadingProgress>( {
+    active			: false,
+    total			: 0,
+    completed		: 0,
+    failed			: 0,
+    totalBytes		: 0,
+    currentFileName	: '',
+    canCancel		: false,
+    cancelling		: false,
+  } );
   const audioEngine = new AudioPreviewEngine();
 
   // Inspector & Navigation state
@@ -80,18 +127,53 @@
   let showExportAudioWarning = $state(false);
   let exportAbort: AbortController | null = null;
 
+  // Project persistence state (localStorage compressed via lz-string + IndexedDB for local media blobs)
+  let savedProjects = $state<SavedProjectSummary[]>( [] );
+  let currentProjectId = $state<string | null>( null );
+  let currentProjectName = $state<string>( '' );
+  let currentProjectCreatedAt = $state<number>( 0 );
+  let autoSaveEnabled = $state<boolean>( false );
+  let hasUnsavedChanges = $state<boolean>( false );
+  let isSavingProject = $state<boolean>( false );
+  let isRestoringProject = $state<boolean>( false );
+  let projectSaveError = $state<string | null>( null );
+  let projectsModalOpen = $state<boolean>( false );
+  let projectsModalMode = $state<ProjectsModalMode>( 'list' );
+  let storageBytes = $state<number>( 0 );
+  let lastSavedSignature = $state<string>( '' );
+  const persistedBlobKeys: Set<string> = new Set<string>();
+  let autoSaveTimer: number | null = null;
+
   const validSlides = $derived(slides.filter((s) => s.loaded && !s.error && s.img));
   const totalDuration = $derived(getTotalDuration(validSlides.length, config.slideDuration));
-  const selectedAudioDuration = $derived(
-    audioTrack ? Math.max( 0.1, audioTrack.trimEnd - audioTrack.trimStart ) : 0
+  const playlistTimeline = $derived( getPlaylistTimeline( audioPlaylist ) );
+  const hasActiveAudio = $derived(
+    audioMode === 'playlist' ? audioPlaylist.tracks.length > 0 : audioTrack !== null
   );
-  const isAudioLongerThanSlides = $derived(
-    audioTrack !== null &&
+  const selectedAudioDuration = $derived(
+    audioMode === 'playlist'
+      ? playlistTimeline.totalDuration
+      : audioTrack
+        ? Math.max( 0.1, audioTrack.trimEnd - audioTrack.trimStart )
+        : 0
+  );
+  const isAudioLongerThanSlides = $derived.by( (): boolean => {
+    if ( totalDuration <= 0 ) return false;
+    if ( audioMode === 'playlist' ) {
+      return (
+        audioPlaylist.tracks.length > 0 &&
+        !audioPlaylist.muted &&
+        audioPlaylist.volume > 0 &&
+        playlistTimeline.totalDuration > totalDuration + 0.15
+      );
+    }
+    return (
+      audioTrack !== null &&
       !audioTrack.muted &&
       audioTrack.volume > 0 &&
-      totalDuration > 0 &&
       selectedAudioDuration > totalDuration + 0.15
-  );
+    );
+  } );
   const isCoveringAudio = $derived( config.repeatSlidesToAudio && isAudioLongerThanSlides );
   const playbackDuration = $derived( isCoveringAudio ? selectedAudioDuration : totalDuration );
 
@@ -111,6 +193,75 @@
       config.randomSeed
     )
   );
+
+  const projectStateSignature = $derived.by( (): string => {
+    return JSON.stringify( {
+      config				: config,
+      slides				: slides.map( ( s: SlideItem ) => ( { id: s.id, name: s.name, blobKey: s.blobKey, isDefault: s.isDefault } ) ),
+      audioMode				: audioMode,
+      audioTrack			: audioTrack
+        ? {
+            fileName		: audioTrack.fileName,
+            trimStart		: audioTrack.trimStart,
+            trimEnd			: audioTrack.trimEnd,
+            volume			: audioTrack.volume,
+            muted			: audioTrack.muted,
+            loop			: audioTrack.loop,
+            fadeIn			: audioTrack.fadeIn,
+            fadeOut			: audioTrack.fadeOut,
+            lockToDuration	: audioTrack.lockToDuration,
+            libraryTrackId	: audioTrack.libraryTrackId,
+            blobKey			: audioTrack.blobKey,
+          }
+        : null,
+      audioPlaylist			: {
+        orderMode			: audioPlaylist.orderMode,
+        randomSeed			: audioPlaylist.randomSeed,
+        transitionMode		: audioPlaylist.transitionMode,
+        selectedTransitions	: audioPlaylist.selectedTransitions,
+        transitionDuration	: audioPlaylist.transitionDuration,
+        playAllFull			: audioPlaylist.playAllFull,
+        volume				: audioPlaylist.volume,
+        muted				: audioPlaylist.muted,
+        loop				: audioPlaylist.loop,
+        tracks				: audioPlaylist.tracks.map( ( t: PlaylistTrackItem ) => ( { id: t.id, fileName: t.fileName, libraryTrackId: t.libraryTrackId, blobKey: t.blobKey } ) ),
+      },
+      exportFormat			: exportFormat,
+      exportResolution		: exportResolution,
+      exportFps				: exportFps,
+    } );
+  } );
+
+  // Track unsaved changes & trigger debounced auto-save ONLY when switch is enabled after 1st save
+  $effect( (): (() => void) | void => {
+    const sig: string = projectStateSignature;
+    const projId: string | null = currentProjectId;
+    const autoOn: boolean = autoSaveEnabled;
+    const restoring: boolean = isRestoringProject;
+    const loading: boolean = isLoadingAudio;
+
+    if ( !projId || restoring ) return;
+
+    if ( sig !== lastSavedSignature ) {
+      hasUnsavedChanges = true;
+      if ( autoOn && !loading ) {
+        if ( autoSaveTimer !== null ) {
+          window.clearTimeout( autoSaveTimer );
+        }
+        autoSaveTimer = window.setTimeout( (): void => {
+          autoSaveTimer = null;
+          void persistCurrentProject();
+        }, 1200 );
+      }
+    }
+
+    return (): void => {
+      if ( autoSaveTimer !== null ) {
+        window.clearTimeout( autoSaveTimer );
+        autoSaveTimer = null;
+      }
+    };
+  } );
 
   // Keep locked audio trim automatically synced when totalDuration changes
   $effect(() => {
@@ -139,11 +290,29 @@
   });
 
   // Update live audio volume without restarting playback
-  $effect(() => {
-    if (audioTrack) {
-      audioEngine.updateVolume(audioTrack.volume, audioTrack.muted);
+  $effect( (): void => {
+    if ( audioMode === 'playlist' ) {
+      if ( audioPlaylist.tracks.length > 0 ) {
+        audioEngine.updateVolume( audioPlaylist.volume, audioPlaylist.muted );
+      }
+    } else if ( audioTrack ) {
+      audioEngine.updateVolume( audioTrack.volume, audioTrack.muted );
     }
-  });
+  } );
+
+  function startActiveAudioEngine( positionSec: number, onEnded?: () => void ): void {
+    if ( audioMode === 'playlist' ) {
+      if ( audioPlaylist.tracks.length > 0 ) {
+        audioEngine.startPlaylist( audioPlaylist, positionSec, onEnded );
+      } else {
+        audioEngine.stop();
+      }
+    } else if ( audioTrack ) {
+      audioEngine.start( audioTrack, positionSec, onEnded );
+    } else {
+      audioEngine.stop();
+    }
+  }
 
   // Main requestAnimationFrame playback loop (only re-runs when isPlaying toggles)
   let rafId = 0;
@@ -165,11 +334,10 @@
     }
 
     isAuditioningAudio = false;
-    const initialTrack = untrack(() => audioTrack);
     const startPos = untrack(() => currentTime);
-    if (initialTrack) {
-      audioEngine.start(initialTrack, startPos);
-    }
+    untrack( (): void => {
+      startActiveAudioEngine( startPos );
+    } );
 
     lastFrameTs = performance.now();
 
@@ -188,9 +356,7 @@
       if (next >= dur) {
         if (config.loopSlideshow) {
           currentTime = next % dur;
-          if (audioTrack) {
-            audioEngine.start(audioTrack, currentTime);
-          }
+          startActiveAudioEngine( currentTime );
         } else {
           currentTime = dur;
           isPlaying = false;
@@ -222,18 +388,26 @@
     }
   }
 
-  function createSlideFromUrl(name: string, url: string, isDefault = false): SlideItem {
+  function createSlideFromUrl(
+    name: string,
+    url: string,
+    isDefault = false,
+    blobKey?: string,
+    sourceBlob?: Blob
+  ): SlideItem {
     const id = `slide-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const item: SlideItem = {
-      id,
-      name,
-      url,
-      img: null,
-      width: 0,
-      height: 0,
-      loaded: false,
-      error: false,
-      isDefault,
+      id			: id,
+      name			: name,
+      url			: url,
+      img			: null,
+      width			: 0,
+      height		: 0,
+      loaded		: false,
+      error			: false,
+      isDefault		: isDefault,
+      blobKey		: blobKey,
+      sourceBlob	: sourceBlob,
     };
 
     const img = new Image();
@@ -278,7 +452,8 @@
 
     const newItems = files.map((file) => {
       const objectUrl = URL.createObjectURL(file);
-      return createSlideFromUrl(file.name, objectUrl, false);
+      const blobKey: string = `img-${Date.now()}-${Math.random().toString( 36 ).slice( 2, 8 )}`;
+      return createSlideFromUrl( file.name, objectUrl, false, blobKey, file );
     });
 
     slides = [...slides, ...newItems];
@@ -295,7 +470,13 @@
   function handleDuplicateSlide(idx: number) {
     const target = slides[idx];
     if (!target) return;
-    const dup = createSlideFromUrl(`${target.name.replace(/\.[^.]+$/, '')} (copia)`, target.url, target.isDefault);
+    const dup = createSlideFromUrl(
+      `${target.name.replace(/\.[^.]+$/, '')} (copia)`,
+      target.url,
+      target.isDefault,
+      target.blobKey,
+      target.sourceBlob
+    );
     const copy = [...slides];
     copy.splice(idx + 1, 0, dup);
     slides = copy;
@@ -331,8 +512,8 @@
   function handleSeek(timeSec: number) {
     const clamped = Math.max( 0, Math.min( playbackDuration, timeSec ) );
     currentTime = clamped;
-    if (isPlaying && audioTrack) {
-      audioEngine.start(audioTrack, clamped);
+    if ( isPlaying ) {
+      startActiveAudioEngine( clamped );
     }
   }
 
@@ -401,11 +582,30 @@
     };
   }
 
-  async function handleUploadAudio(file: File) {
+  function handleCancelAudioLoad(): void {
+    audioLoadCancelled = true;
+    audioLoadingProgress = {
+      ...audioLoadingProgress,
+      cancelling	: true,
+    };
+  }
+
+  async function handleUploadAudio( file: File ): Promise<void> {
     isLoadingAudio = true;
     audioError = null;
+    audioLoadingProgress = {
+      active			: true,
+      total			: 1,
+      completed		: 0,
+      failed			: 0,
+      totalBytes		: file.size,
+      currentFileName	: file.name,
+      canCancel		: false,
+      cancelling		: false,
+    };
     try {
-      const { buffer, peaks, duration } = await decodeAudioFile(file);
+      const { buffer, peaks, duration } = await decodeAudioFile( file );
+      const blobKey: string = `aud-${Date.now()}-${Math.random().toString( 36 ).slice( 2, 8 )}`;
       audioTrack = {
         fileName		: file.name,
         buffer			: buffer,
@@ -419,14 +619,20 @@
         fadeIn			: audioTrack ? audioTrack.fadeIn : true,
         fadeOut			: audioTrack ? audioTrack.fadeOut : true,
         lockToDuration	: false,
+        blobKey			: blobKey,
+        sourceBlob		: file,
       };
-      if (isPlaying) {
-        audioEngine.start(audioTrack, currentTime);
+      if ( isPlaying ) {
+        audioEngine.start( audioTrack, currentTime );
       }
     } catch {
       audioError = 'No se pudo leer este archivo de audio. Prueba con MP3, WAV u OGG.';
     } finally {
       isLoadingAudio = false;
+      audioLoadingProgress = {
+        ...audioLoadingProgress,
+        active	: false,
+      };
     }
   }
 
@@ -514,9 +720,305 @@
 
   function handleRemoveAudio() {
     isAuditioningAudio = false;
-    audioEngine.stop();
+    if ( audioMode === 'single' ) {
+      audioEngine.stop();
+    }
     audioTrack = null;
     audioError = null;
+  }
+
+  function handleChangeAudioMode( mode: AudioSourceMode ): void {
+    if ( audioMode === mode ) return;
+    isAuditioningAudio = false;
+    audioMode = mode;
+    audioError = null;
+    if ( isPlaying ) {
+      currentTime = Math.min( currentTime, Math.max( 0, playbackDuration - 0.01 ) );
+      startActiveAudioEngine( currentTime );
+    } else {
+      audioEngine.stop();
+    }
+  }
+
+  async function handleUploadPlaylistFiles( fileList: FileList | File[] ): Promise<void> {
+    const files: File[] = Array.from( fileList ).filter(
+      ( f: File ): boolean => f.type.startsWith( 'audio/' ) || /\.(mp3|wav|ogg|m4a|opus|aac|flac|webm)$/i.test( f.name )
+    );
+    if ( files.length === 0 ) return;
+
+    const totalBytes: number = files.reduce( ( sum: number, f: File ): number => sum + f.size, 0 );
+    audioLoadCancelled = false;
+    isLoadingAudio = true;
+    audioError = null;
+    audioLoadingProgress = {
+      active			: true,
+      total			: files.length,
+      completed		: 0,
+      failed			: 0,
+      totalBytes		: totalBytes,
+      currentFileName	: files[ 0 ].name,
+      canCancel		: files.length > 1,
+      cancelling		: false,
+    };
+
+    const sharedCtx: AudioContext = createAudioContext();
+    const added: PlaylistTrackItem[] = [];
+    const batchSize: number = 3;
+    let completedCount: number = 0;
+    let failedCount: number = 0;
+
+    try {
+      // Yield once so the loading overlay renders immediately before heavy decoding begins
+      await new Promise<void>( ( resolve ) => window.setTimeout( resolve, 20 ) );
+
+      for ( let i = 0; i < files.length; i += batchSize ) {
+        if ( audioLoadCancelled ) break;
+
+        const batch: File[] = files.slice( i, i + batchSize );
+        audioLoadingProgress = {
+          ...audioLoadingProgress,
+          currentFileName	: batch[ 0 ].name,
+        };
+
+        const batchResults: ( PlaylistTrackItem | null )[] = await Promise.all(
+          batch.map( async ( file: File ): Promise<PlaylistTrackItem | null> => {
+            try {
+              const decoded = await decodePlaylistAudioFile( file, sharedCtx );
+              const blobKey: string = `pl-${Date.now()}-${Math.random().toString( 36 ).slice( 2, 8 )}`;
+              return {
+                id			: `pl-${Date.now()}-${Math.random().toString( 36 ).slice( 2, 8 )}`,
+                fileName	: file.name,
+                buffer		: decoded.buffer,
+                duration	: decoded.duration,
+                blobKey		: blobKey,
+                sourceBlob	: file,
+              };
+            } catch {
+              failedCount++;
+              return null;
+            } finally {
+              completedCount++;
+              audioLoadingProgress = {
+                ...audioLoadingProgress,
+                completed		: completedCount,
+                failed			: failedCount,
+                currentFileName	: file.name,
+              };
+            }
+          } )
+        );
+
+        for ( const item of batchResults ) {
+          if ( item ) {
+            added.push( item );
+          }
+        }
+
+        // Yield to keep equalizer animation, progress bar, and Cancel button responsive
+        await new Promise<void>( ( resolve ) => window.setTimeout( resolve, 16 ) );
+      }
+
+      if ( added.length > 0 ) {
+        audioPlaylist = {
+          ...audioPlaylist,
+          tracks	: [ ...audioPlaylist.tracks, ...added ],
+        };
+        if ( isPlaying && audioMode === 'playlist' ) {
+          startActiveAudioEngine( currentTime );
+        }
+      }
+
+      if ( failedCount > 0 ) {
+        audioError =
+          added.length > 0
+            ? `Se cargaron ${added.length} canciones y se omitieron ${failedCount} archivo(s) no compatibles.`
+            : 'No se pudo leer ninguno de los archivos seleccionados. Prueba con MP3, WAV, OGG u OPUS.';
+      }
+    } finally {
+      if ( sharedCtx.state !== 'closed' ) {
+        void sharedCtx.close();
+      }
+      isLoadingAudio = false;
+      audioLoadingProgress = {
+        ...audioLoadingProgress,
+        active		: false,
+        cancelling	: false,
+      };
+    }
+  }
+
+  async function handleAddLibraryTrackToPlaylist( trackId: string ): Promise<void> {
+    isLoadingAudio = true;
+    audioError = null;
+    try {
+      const loaded = await loadMusicLibraryTrack( trackId );
+      const item: PlaylistTrackItem = {
+        id				: `pl-${Date.now()}-${Math.random().toString( 36 ).slice( 2, 8 )}`,
+        fileName		: loaded.fileName,
+        buffer			: loaded.buffer,
+        duration		: loaded.duration,
+        libraryTrackId	: loaded.trackId,
+      };
+      audioPlaylist = {
+        ...audioPlaylist,
+        tracks	: [ ...audioPlaylist.tracks, item ],
+      };
+      if ( isPlaying && audioMode === 'playlist' ) {
+        startActiveAudioEngine( currentTime );
+      }
+    } catch {
+      audioError = 'No se pudo añadir esta pista de la biblioteca a la lista.';
+    } finally {
+      isLoadingAudio = false;
+    }
+  }
+
+  function handleMovePlaylistTrack( fromIdx: number, toIdx: number ): void {
+    if ( toIdx < 0 || toIdx >= audioPlaylist.tracks.length || fromIdx === toIdx ) return;
+    const copy: PlaylistTrackItem[] = [ ...audioPlaylist.tracks ];
+    const [ moved ] = copy.splice( fromIdx, 1 );
+    copy.splice( toIdx, 0, moved );
+    audioPlaylist = {
+      ...audioPlaylist,
+      tracks	: copy,
+    };
+    if ( isPlaying && audioMode === 'playlist' ) {
+      startActiveAudioEngine( currentTime );
+    }
+  }
+
+  function handleRemovePlaylistTrack( id: string ): void {
+    audioPlaylist = {
+      ...audioPlaylist,
+      tracks	: audioPlaylist.tracks.filter( ( t: PlaylistTrackItem ): boolean => t.id !== id ),
+    };
+    if ( audioPlaylist.tracks.length === 0 ) {
+      isAuditioningAudio = false;
+      if ( audioMode === 'playlist' ) {
+        audioEngine.stop();
+      }
+    } else if ( isPlaying && audioMode === 'playlist' ) {
+      startActiveAudioEngine( currentTime );
+    }
+  }
+
+  function handleClearPlaylist(): void {
+    isAuditioningAudio = false;
+    if ( audioMode === 'playlist' ) {
+      audioEngine.stop();
+    }
+    audioPlaylist = {
+      ...audioPlaylist,
+      tracks	: [],
+    };
+    audioError = null;
+  }
+
+  function handleUpdatePlaylist( patch: Partial<AudioPlaylistConfig> ): void {
+    const needsRestart: boolean =
+      patch.orderMode !== undefined ||
+      patch.randomSeed !== undefined ||
+      patch.transitionMode !== undefined ||
+      patch.selectedTransitions !== undefined ||
+      patch.transitionDuration !== undefined ||
+      patch.loop !== undefined;
+
+    audioPlaylist = {
+      ...audioPlaylist,
+      ...patch,
+    };
+
+    if ( audioMode === 'playlist' && needsRestart ) {
+      if ( isPlaying ) {
+        startActiveAudioEngine( currentTime );
+      } else if ( isAuditioningAudio ) {
+        audioEngine.startPlaylist( audioPlaylist, 0, (): void => {
+          isAuditioningAudio = false;
+        } );
+      }
+    }
+  }
+
+  function handleTogglePlaylistTransition( id: AudioTransitionId ): void {
+    const exists: boolean = audioPlaylist.selectedTransitions.includes( id );
+    if ( exists ) {
+      if ( audioPlaylist.selectedTransitions.length === 1 ) return;
+      handleUpdatePlaylist( {
+        selectedTransitions	: audioPlaylist.selectedTransitions.filter( ( t: AudioTransitionId ): boolean => t !== id ),
+      } );
+    } else {
+      handleUpdatePlaylist( {
+        selectedTransitions	: [ ...audioPlaylist.selectedTransitions, id ],
+      } );
+    }
+  }
+
+  function handleRerollPlaylistOrder(): void {
+    handleUpdatePlaylist( {
+      randomSeed	: Math.floor( Math.random() * 1_000_000 ),
+    } );
+  }
+
+  function handleToggleAuditionPlaylist(): void {
+    if ( audioPlaylist.tracks.length === 0 ) return;
+    if ( isAuditioningAudio ) {
+      isAuditioningAudio = false;
+      audioEngine.stop();
+    } else {
+      isPlaying = false;
+      isAuditioningAudio = true;
+      const startPos: number =
+        playlistTimeline.totalDuration > 0
+          ? Math.max( 0, Math.min( currentTime, playlistTimeline.totalDuration - 0.05 ) )
+          : 0;
+      audioEngine.startPlaylist( audioPlaylist, startPos, (): void => {
+        isAuditioningAudio = false;
+      } );
+    }
+  }
+
+  function getCurrentPlaylistEntryIndex(): number {
+    const entries = playlistTimeline.entries;
+    if ( entries.length === 0 || playlistTimeline.totalDuration <= 0 ) return 0;
+    const pos: number = audioPlaylist.loop
+      ? ( ( currentTime % playlistTimeline.totalDuration ) + playlistTimeline.totalDuration ) % playlistTimeline.totalDuration
+      : Math.min( Math.max( 0, currentTime ), playlistTimeline.totalDuration );
+    const idx: number = entries.findIndex(
+      ( entry ): boolean => pos >= entry.startOffset && pos < entry.endOffset
+    );
+    return idx >= 0 ? idx : 0;
+  }
+
+  function handleSelectPlaylistTrack( entryIndex: number ): void {
+    const entries = playlistTimeline.entries;
+    if ( entries.length === 0 ) return;
+    const safeIdx: number = ( ( entryIndex % entries.length ) + entries.length ) % entries.length;
+    const targetOffset: number = entries[ safeIdx ].startOffset;
+    currentTime = targetOffset;
+
+    if ( isPlaying && audioMode === 'playlist' ) {
+      startActiveAudioEngine( targetOffset );
+    } else if ( isAuditioningAudio && audioMode === 'playlist' ) {
+      audioEngine.startPlaylist( audioPlaylist, targetOffset, (): void => {
+        isAuditioningAudio = false;
+      } );
+    }
+  }
+
+  function handlePrevPlaylistTrack(): void {
+    const entries = playlistTimeline.entries;
+    if ( entries.length === 0 ) return;
+    const currentIdx: number = getCurrentPlaylistEntryIndex();
+    const targetIdx: number = currentIdx > 0 ? currentIdx - 1 : entries.length - 1;
+    handleSelectPlaylistTrack( targetIdx );
+  }
+
+  function handleNextPlaylistTrack(): void {
+    const entries = playlistTimeline.entries;
+    if ( entries.length === 0 ) return;
+    const currentIdx: number = getCurrentPlaylistEntryIndex();
+    const targetIdx: number = ( currentIdx + 1 ) % entries.length;
+    handleSelectPlaylistTrack( targetIdx );
   }
 
   function handleChangeExportFormat(fmt: ExportFormat) {
@@ -563,7 +1065,9 @@
           ? await exportSlideshowVideo({
               slides: validSlides,
               config,
+              audioMode,
               audioTrack,
+              audioPlaylist,
               resolution: exportResolution,
               fps: exportFps,
               onProgress: (pct, status) => {
@@ -627,7 +1131,377 @@
     }
   }
 
+  function buildAudioSummaryText(): string {
+    if ( audioMode === 'playlist' && audioPlaylist.tracks.length > 0 ) {
+      return `Lista (${audioPlaylist.tracks.length} · ${formatTime( playlistTimeline.totalDuration )})`;
+    }
+    if ( audioMode === 'single' && audioTrack ) {
+      return audioTrack.fileName.replace( /\.[^.]+$/, '' );
+    }
+    return 'Sin música';
+  }
+
+  async function persistProjectRecord(
+    id: string,
+    name: string,
+    createdAt: number
+  ): Promise<void> {
+    if ( isSavingProject ) return;
+    isSavingProject = true;
+    projectSaveError = null;
+    try {
+      // Save any new local binary files into IndexedDB (skip already-persisted keys for instant auto-save)
+      for ( const slide of slides ) {
+        if ( !slide.isDefault && slide.blobKey && slide.sourceBlob && !persistedBlobKeys.has( slide.blobKey ) ) {
+          await saveMediaBlob( slide.blobKey, slide.sourceBlob );
+          persistedBlobKeys.add( slide.blobKey );
+        }
+      }
+
+      if ( audioTrack && audioTrack.blobKey && audioTrack.sourceBlob && !persistedBlobKeys.has( audioTrack.blobKey ) ) {
+        await saveMediaBlob( audioTrack.blobKey, audioTrack.sourceBlob );
+        persistedBlobKeys.add( audioTrack.blobKey );
+      }
+
+      for ( const track of audioPlaylist.tracks ) {
+        if ( track.blobKey && track.sourceBlob && !persistedBlobKeys.has( track.blobKey ) ) {
+          await saveMediaBlob( track.blobKey, track.sourceBlob );
+          persistedBlobKeys.add( track.blobKey );
+        }
+      }
+
+      const serializedSlides: SerializedSlideItem[] = slides.map( ( s: SlideItem ): SerializedSlideItem => ( {
+        id			: s.id,
+        name		: s.name,
+        url			: s.isDefault ? s.url : undefined,
+        isDefault	: Boolean( s.isDefault ),
+        blobKey		: s.isDefault ? undefined : s.blobKey,
+      } ) );
+
+      const record: SavedProjectRecord = {
+        id					: id,
+        name				: name,
+        createdAt			: createdAt,
+        updatedAt			: Date.now(),
+        slideCount			: slides.length,
+        audioSummary		: buildAudioSummaryText(),
+        config				: { ...config, selectedAnimations: [ ...config.selectedAnimations ] },
+        slides				: serializedSlides,
+        audioMode			: audioMode,
+        audioTrack			: audioTrack
+          ? {
+              fileName			: audioTrack.fileName,
+              trimStart			: audioTrack.trimStart,
+              trimEnd			: audioTrack.trimEnd,
+              volume			: audioTrack.volume,
+              muted				: audioTrack.muted,
+              loop				: audioTrack.loop,
+              fadeIn			: audioTrack.fadeIn,
+              fadeOut			: audioTrack.fadeOut,
+              lockToDuration	: audioTrack.lockToDuration,
+              libraryTrackId	: audioTrack.libraryTrackId,
+              blobKey			: audioTrack.blobKey,
+            }
+          : null,
+        audioPlaylist		: {
+          orderMode				: audioPlaylist.orderMode,
+          randomSeed			: audioPlaylist.randomSeed,
+          transitionMode		: audioPlaylist.transitionMode,
+          selectedTransitions	: [ ...audioPlaylist.selectedTransitions ],
+          transitionDuration	: audioPlaylist.transitionDuration,
+          playAllFull			: audioPlaylist.playAllFull,
+          volume				: audioPlaylist.volume,
+          muted					: audioPlaylist.muted,
+          loop					: audioPlaylist.loop,
+          tracks				: audioPlaylist.tracks.map( ( t: PlaylistTrackItem ) => ( {
+            id				: t.id,
+            fileName		: t.fileName,
+            libraryTrackId	: t.libraryTrackId,
+            blobKey			: t.blobKey,
+          } ) ),
+        },
+        exportFormat		: exportFormat,
+        exportResolution	: exportResolution,
+        exportFps			: exportFps,
+      };
+
+      savedProjects = saveProjectRecord( record );
+      storageBytes = getLocalStorageCompressedBytes();
+      currentProjectId = id;
+      currentProjectName = name;
+      currentProjectCreatedAt = createdAt;
+      lastSavedSignature = projectStateSignature;
+      hasUnsavedChanges = false;
+    } catch {
+      projectSaveError = 'No se pudo guardar el proyecto. Verifica el espacio disponible en el navegador.';
+    } finally {
+      isSavingProject = false;
+    }
+  }
+
+  async function persistCurrentProject(): Promise<void> {
+    if ( !currentProjectId ) return;
+    await persistProjectRecord( currentProjectId, currentProjectName, currentProjectCreatedAt || Date.now() );
+  }
+
+  function handleHeaderSaveClick(): void {
+    projectSaveError = null;
+    if ( !currentProjectId ) {
+      projectsModalMode = 'save-as';
+      projectsModalOpen = true;
+      return;
+    }
+    void persistCurrentProject();
+  }
+
+  function handleOpenProjectsModal(): void {
+    projectSaveError = null;
+    savedProjects = listSavedProjects();
+    storageBytes = getLocalStorageCompressedBytes();
+    projectsModalMode = 'list';
+    projectsModalOpen = true;
+  }
+
+  async function handleSaveNewProject( name: string ): Promise<void> {
+    const id: string = `proj-${Date.now()}-${Math.random().toString( 36 ).slice( 2, 7 )}`;
+    const now: number = Date.now();
+    await persistProjectRecord( id, name, now );
+    if ( !projectSaveError ) {
+      projectsModalOpen = false;
+    }
+  }
+
+  function handleRenameSavedProject( id: string, newName: string ): void {
+    savedProjects = renameProjectRecord( id, newName );
+    storageBytes = getLocalStorageCompressedBytes();
+    if ( currentProjectId === id ) {
+      currentProjectName = newName;
+    }
+  }
+
+  async function handleDeleteSavedProject( id: string ): Promise<void> {
+    savedProjects = await deleteProjectRecord( id );
+    storageBytes = getLocalStorageCompressedBytes();
+    if ( currentProjectId === id ) {
+      currentProjectId = null;
+      currentProjectName = '';
+      currentProjectCreatedAt = 0;
+      autoSaveEnabled = false;
+      hasUnsavedChanges = false;
+      lastSavedSignature = '';
+    }
+  }
+
+  async function handleOpenSavedProject( id: string ): Promise<void> {
+    const record: SavedProjectRecord | null = loadProjectRecord( id );
+    if ( !record ) {
+      projectSaveError = 'No se encontró este proyecto guardado.';
+      return;
+    }
+
+    projectsModalOpen = false;
+    isPlaying = false;
+    isAuditioningAudio = false;
+    audioEngine.stop();
+    currentTime = 0;
+    isRestoringProject = true;
+    audioError = null;
+
+    try {
+      // 1. Revoke previous blob URLs from slides
+      slides.forEach( ( s: SlideItem ): void => {
+        if ( !s.isDefault && s.url.startsWith( 'blob:' ) ) {
+          URL.revokeObjectURL( s.url );
+        }
+      } );
+
+      // 2. Restore config & export settings
+      config = {
+        ...config,
+        ...record.config,
+      };
+      exportFormat = record.exportFormat;
+      exportResolution = record.exportResolution;
+      exportFps = record.exportFps;
+      audioMode = record.audioMode;
+
+      // 3. Restore slides (default + IndexedDB blobs)
+      const restoredSlides: SlideItem[] = [];
+      for ( const item of record.slides ) {
+        if ( item.isDefault && item.url ) {
+          restoredSlides.push( createSlideFromUrl( item.name, item.url, true ) );
+        } else if ( item.blobKey ) {
+          const blob: Blob | null = await getMediaBlob( item.blobKey );
+          if ( blob ) {
+            persistedBlobKeys.add( item.blobKey );
+            const objUrl: string = URL.createObjectURL( blob );
+            restoredSlides.push( createSlideFromUrl( item.name, objUrl, false, item.blobKey, blob ) );
+          }
+        }
+      }
+      slides = restoredSlides;
+
+      // 4. Restore single audio track
+      if ( record.audioTrack ) {
+        const savedSingle = record.audioTrack;
+        if ( savedSingle.libraryTrackId ) {
+          const loaded = await loadMusicLibraryTrack( savedSingle.libraryTrackId );
+          audioTrack = {
+            fileName		: loaded.fileName,
+            buffer			: loaded.buffer,
+            peaks			: loaded.peaks,
+            duration		: loaded.duration,
+            trimStart		: savedSingle.trimStart,
+            trimEnd			: Math.min( loaded.duration, savedSingle.trimEnd ),
+            volume			: savedSingle.volume,
+            muted			: savedSingle.muted,
+            loop			: savedSingle.loop,
+            fadeIn			: savedSingle.fadeIn,
+            fadeOut			: savedSingle.fadeOut,
+            lockToDuration	: savedSingle.lockToDuration,
+            libraryTrackId	: savedSingle.libraryTrackId,
+          };
+        } else if ( savedSingle.blobKey ) {
+          const blob: Blob | null = await getMediaBlob( savedSingle.blobKey );
+          if ( blob ) {
+            persistedBlobKeys.add( savedSingle.blobKey );
+            const decoded = await decodeAudioBuffer( await blob.arrayBuffer() );
+            audioTrack = {
+              fileName		: savedSingle.fileName,
+              buffer		: decoded.buffer,
+              peaks			: decoded.peaks,
+              duration		: decoded.duration,
+              trimStart		: savedSingle.trimStart,
+              trimEnd		: Math.min( decoded.duration, savedSingle.trimEnd ),
+              volume		: savedSingle.volume,
+              muted			: savedSingle.muted,
+              loop			: savedSingle.loop,
+              fadeIn		: savedSingle.fadeIn,
+              fadeOut		: savedSingle.fadeOut,
+              lockToDuration: savedSingle.lockToDuration,
+              blobKey		: savedSingle.blobKey,
+              sourceBlob	: blob,
+            };
+          } else {
+            audioTrack = null;
+          }
+        } else {
+          audioTrack = null;
+        }
+      } else {
+        audioTrack = null;
+      }
+
+      // 5. Restore playlist tracks (with live AudioLoadingOverlay if there are tracks)
+      const savedPlTracks = record.audioPlaylist.tracks;
+      const restoredPlaylistTracks: PlaylistTrackItem[] = [];
+
+      if ( savedPlTracks.length > 0 ) {
+        isLoadingAudio = true;
+        audioLoadCancelled = false;
+        audioLoadingProgress = {
+          active			: true,
+          total				: savedPlTracks.length,
+          completed			: 0,
+          failed			: 0,
+          totalBytes		: 0,
+          currentFileName	: savedPlTracks[ 0 ].fileName,
+          canCancel			: false,
+          cancelling		: false,
+        };
+
+        const sharedCtx: AudioContext = createAudioContext();
+        let doneCount: number = 0;
+        let failCount: number = 0;
+
+        try {
+          await new Promise<void>( ( resolve ) => window.setTimeout( resolve, 16 ) );
+          for ( let i = 0; i < savedPlTracks.length; i += 3 ) {
+            const batch = savedPlTracks.slice( i, i + 3 );
+            const results: ( PlaylistTrackItem | null )[] = await Promise.all(
+              batch.map( async ( item ): Promise<PlaylistTrackItem | null> => {
+                try {
+                  if ( item.libraryTrackId ) {
+                    const loaded = await loadMusicLibraryTrack( item.libraryTrackId );
+                    return {
+                      id				: item.id,
+                      fileName			: loaded.fileName,
+                      buffer			: loaded.buffer,
+                      duration			: loaded.duration,
+                      libraryTrackId	: item.libraryTrackId,
+                    };
+                  }
+                  if ( item.blobKey ) {
+                    const blob: Blob | null = await getMediaBlob( item.blobKey );
+                    if ( blob ) {
+                      persistedBlobKeys.add( item.blobKey );
+                      const buffer: AudioBuffer = await sharedCtx.decodeAudioData( await blob.arrayBuffer() );
+                      return {
+                        id			: item.id,
+                        fileName	: item.fileName,
+                        buffer		: buffer,
+                        duration	: buffer.duration,
+                        blobKey		: item.blobKey,
+                        sourceBlob	: blob,
+                      };
+                    }
+                  }
+                  failCount++;
+                  return null;
+                } catch {
+                  failCount++;
+                  return null;
+                } finally {
+                  doneCount++;
+                  audioLoadingProgress = {
+                    ...audioLoadingProgress,
+                    completed		: doneCount,
+                    failed			: failCount,
+                    currentFileName	: item.fileName,
+                  };
+                }
+              } )
+            );
+
+            for ( const r of results ) {
+              if ( r ) restoredPlaylistTracks.push( r );
+            }
+            await new Promise<void>( ( resolve ) => window.setTimeout( resolve, 12 ) );
+          }
+        } finally {
+          if ( sharedCtx.state !== 'closed' ) {
+            void sharedCtx.close();
+          }
+          isLoadingAudio = false;
+          audioLoadingProgress = {
+            ...audioLoadingProgress,
+            active	: false,
+          };
+        }
+      }
+
+      audioPlaylist = {
+        ...record.audioPlaylist,
+        tracks	: restoredPlaylistTracks,
+      };
+
+      currentProjectId = record.id;
+      currentProjectName = record.name;
+      currentProjectCreatedAt = record.createdAt;
+      hasUnsavedChanges = false;
+      // Snapshot signature on next microtask after reactive state settles
+      await Promise.resolve();
+      lastSavedSignature = projectStateSignature;
+    } finally {
+      isRestoringProject = false;
+    }
+  }
+
   function handleGlobalKeydown(e: KeyboardEvent) {
+    if ( e.key === 'Escape' && projectsModalOpen ) {
+      projectsModalOpen = false;
+      return;
+    }
     if ( e.key === 'Escape' && showExportAudioWarning ) {
       showExportAudioWarning = false;
       return;
@@ -642,10 +1516,13 @@
 
   onMount(() => {
     loadStarterGallery();
+    savedProjects = listSavedProjects();
+    storageBytes = getLocalStorageCompressedBytes();
   });
 
   onDestroy(() => {
     if (rafId) cancelAnimationFrame(rafId);
+    if ( autoSaveTimer !== null ) window.clearTimeout( autoSaveTimer );
     audioEngine.dispose();
     exportAbort?.abort();
     if (exportResult?.url) URL.revokeObjectURL(exportResult.url);
@@ -676,8 +1553,17 @@
   <Header
     {activeTab}
     {isDark}
+    {currentProjectId}
+    {currentProjectName}
+    savedProjectsCount={savedProjects.length}
+    {autoSaveEnabled}
+    {hasUnsavedChanges}
+    {isSavingProject}
     onNavigate={navigateToSection}
     onToggleTheme={toggleTheme}
+    onOpenProjects={handleOpenProjectsModal}
+    onSaveProject={handleHeaderSaveClick}
+    onToggleAutoSave={() => ( autoSaveEnabled = !autoSaveEnabled )}
   />
 
   <!-- Main Studio Workspace -->
@@ -755,7 +1641,7 @@
           totalDuration={playbackDuration}
           slidesDuration={totalDuration}
           {isCoveringAudio}
-          hasAudio={audioTrack !== null}
+          hasAudio={hasActiveAudio}
           {isPlaying}
           onTogglePlay={handleTogglePlay}
           onSeek={handleSeek}
@@ -785,7 +1671,10 @@
 
         <div bind:this={audioSectionEl}>
           <AudioTrimEditor
+            {audioMode}
             {audioTrack}
+            {audioPlaylist}
+            {playlistTimeline}
             totalVideoDuration={totalDuration}
             {isCoveringAudio}
             {currentTime}
@@ -794,12 +1683,25 @@
             {isDark}
             {isLoadingAudio}
             {audioError}
+            onChangeAudioMode={handleChangeAudioMode}
             onUploadAudio={handleUploadAudio}
             onLoadSampleAudio={handleLoadLibraryAudio}
             onUpdateAudio={handleUpdateAudio}
             onMatchExactDuration={handleMatchExactDuration}
             onToggleAudition={handleToggleAuditionAudio}
             onRemoveAudio={handleRemoveAudio}
+            onUploadPlaylistFiles={handleUploadPlaylistFiles}
+            onAddLibraryTrackToPlaylist={handleAddLibraryTrackToPlaylist}
+            onMovePlaylistTrack={handleMovePlaylistTrack}
+            onRemovePlaylistTrack={handleRemovePlaylistTrack}
+            onClearPlaylist={handleClearPlaylist}
+            onUpdatePlaylist={handleUpdatePlaylist}
+            onTogglePlaylistTransition={handleTogglePlaylistTransition}
+            onRerollPlaylistOrder={handleRerollPlaylistOrder}
+            onToggleAuditionPlaylist={handleToggleAuditionPlaylist}
+            onSelectPlaylistTrack={handleSelectPlaylistTrack}
+            onPrevPlaylistTrack={handlePrevPlaylistTrack}
+            onNextPlaylistTrack={handleNextPlaylistTrack}
           />
         </div>
       </div>
@@ -811,8 +1713,12 @@
           {config}
           slideCount={validSlides.length}
           {totalDuration}
+          {audioMode}
           {audioTrack}
+          {audioPlaylist}
+          playlistDuration={playlistTimeline.totalDuration}
           {isLoadingAudio}
+          onChangeAudioMode={handleChangeAudioMode}
           {exportFormat}
           {exportResolution}
           {exportFps}
@@ -843,6 +1749,27 @@
   </main>
 
   <Footer />
+
+  <AudioLoadingOverlay
+    progress={audioLoadingProgress}
+    onCancel={handleCancelAudioLoad}
+  />
+
+  <ProjectsModal
+    open={projectsModalOpen}
+    mode={projectsModalMode}
+    projects={savedProjects}
+    {currentProjectId}
+    {storageBytes}
+    isSaving={isSavingProject}
+    saveError={projectSaveError}
+    onClose={() => ( projectsModalOpen = false )}
+    onChangeMode={( m ) => ( projectsModalMode = m )}
+    onSaveNew={handleSaveNewProject}
+    onOpenProject={handleOpenSavedProject}
+    onRenameProject={handleRenameSavedProject}
+    onDeleteProject={handleDeleteSavedProject}
+  />
 
   <!-- Export Warning Modal when Audio Exceeds Slides Duration -->
   {#if showExportAudioWarning}
