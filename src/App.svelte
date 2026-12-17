@@ -1,8 +1,9 @@
 <script lang="ts">
   import { onDestroy, onMount, untrack } from 'svelte';
   import { fade, scale } from 'svelte/transition';
-  import logoUrl from './assets/logo/cadence-studio-right.avif';
   import AudioTrimEditor from './components/AudioTrimEditor.svelte';
+  import Footer from './components/home/Footer.svelte';
+  import Header from './components/home/Header.svelte';
   import Icon from './components/Icon.svelte';
   import InspectorPanel, { type InspectorTab } from './components/InspectorPanel.svelte';
   import PreviewStage from './components/PreviewStage.svelte';
@@ -672,85 +673,12 @@
     ></div>
   </div>
 
-  <!-- Top Bar Contract: Exactly 3 Zones -->
-  <header
-    class="aurora-header sticky top-0 z-30 h-14 transition-colors duration-200"
-  >
-    <div class="max-w-[1440px] h-full mx-auto px-4 sm:px-6 flex items-center justify-between gap-8">
-      <!-- Zone 1: Brand Logo -->
-      <a
-        href="#top"
-        onclick={(e) => {
-          e.preventDefault();
-          window.scrollTo({ top: 0, behavior: 'smooth' });
-        }}
-        aria-label="Cadence Studio — Ir al inicio"
-        class="inline-flex items-center shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 rounded-lg"
-      >
-        <img
-          src={logoUrl}
-          alt="Cadence Studio"
-          class="h-8 sm:h-9 w-auto object-contain select-none"
-        />
-      </a>
-
-      <!-- Zone 2: Clean Single-Line Nav Links -->
-      <nav
-        class="hidden md:flex items-center gap-7 text-sm font-medium text-slate-500 dark:text-slate-400"
-        aria-label="Navegación del estudio"
-      >
-        <button
-          type="button"
-          onclick={() => navigateToSection('slides')}
-          class="hover:text-indigo-600 dark:hover:text-indigo-300 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-        >
-          Diapositivas
-        </button>
-        <button
-          type="button"
-          onclick={() => navigateToSection('animations')}
-          class="transition-colors cursor-pointer whitespace-nowrap shrink-0 {activeTab === 'animations'
-            ? 'text-indigo-600 dark:text-indigo-300 font-semibold'
-            : 'hover:text-indigo-600 dark:hover:text-indigo-300'}"
-        >
-          Animaciones
-        </button>
-        <button
-          type="button"
-          onclick={() => navigateToSection('audio')}
-          class="transition-colors cursor-pointer whitespace-nowrap shrink-0 {activeTab === 'audio'
-            ? 'text-indigo-600 dark:text-indigo-300 font-semibold'
-            : 'hover:text-indigo-600 dark:hover:text-indigo-300'}"
-        >
-          Música
-        </button>
-        <button
-          type="button"
-          onclick={() => navigateToSection('export')}
-          class="transition-colors cursor-pointer whitespace-nowrap shrink-0 {activeTab === 'export'
-            ? 'text-indigo-600 dark:text-indigo-300 font-semibold'
-            : 'hover:text-indigo-600 dark:hover:text-indigo-300'}"
-        >
-          Video y GIF
-        </button>
-      </nav>
-
-      <!-- Zone 3: Theme Toggle -->
-      <div class="shrink-0">
-        <button
-          type="button"
-          onclick={toggleTheme}
-          aria-label={isDark ? 'Cambiar a tema claro' : 'Cambiar a tema oscuro'}
-          class="aurora-control inline-flex items-center gap-2 px-3.5 py-2 rounded-xl hover:border-indigo-400/50 dark:hover:border-indigo-400/40 text-xs font-medium text-slate-700 dark:text-slate-200 transition-all duration-150 cursor-pointer whitespace-nowrap shrink-0"
-        >
-          <span class="inline-flex transition-transform duration-300 {isDark ? 'rotate-0' : 'rotate-180'}">
-            <Icon name={isDark ? 'sun' : 'moon'} size={15} class={isDark ? 'text-amber-300' : 'text-indigo-600'} />
-          </span>
-          <span>{isDark ? 'Tema claro' : 'Tema oscuro'}</span>
-        </button>
-      </div>
-    </div>
-  </header>
+  <Header
+    {activeTab}
+    {isDark}
+    onNavigate={navigateToSection}
+    onToggleTheme={toggleTheme}
+  />
 
   <!-- Main Studio Workspace -->
   <main id="top" class="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-5 space-y-5">
@@ -913,6 +841,8 @@
       </div>
     </div>
   </main>
+
+  <Footer />
 
   <!-- Export Warning Modal when Audio Exceeds Slides Duration -->
   {#if showExportAudioWarning}
